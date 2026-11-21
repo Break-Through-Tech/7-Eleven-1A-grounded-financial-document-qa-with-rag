@@ -14,6 +14,7 @@ Usage, from the repository root:
     python -m src.pipeline --id financebench_id_00705                # one question, fake LLM
     python -m src.pipeline --id financebench_id_00705 --llm ollama   # one question, real model
     python -m src.pipeline --all-dev --llm ollama                    # every dev question we have filings for
+    python -m src.pipeline --all-dev --retriever dense --boost statements  # statement pages first
 
 Only development questions are accepted. Frozen test IDs are refused.
 Page numbers are 0-based, like the dataset: add 1 to find a page in a PDF viewer.
@@ -34,6 +35,7 @@ from src.data.split import load_rows
 from src.eval_retrieval import allowed
 from src.retrieval.bm25 import BM25Index, config_record
 from src.retrieval.queries import load_dev_queries
+from src.retrieval.statement_boost import boost, question_statements, tag_pages
 
 ROOT = Path(__file__).resolve().parents[1]
 DATASET = ROOT / "data" / "financebench_merged.jsonl"
@@ -121,19 +123,27 @@ def build_dense_index(chunks: list[dict], model: str = EMBED_MODEL, revision: st
 
 
 def retrieve(question: str, index: Any, chunks: list[dict],
-             by_id: dict[str, dict], k: int = TOP_K) -> list[tuple[dict, float]]:
+             by_id: dict[str, dict], k: int = TOP_K,
+             page_tags: dict[str, frozenset[str]] | None = None) -> list[tuple[dict, float]]:
     """Top-k (chunk, score) pairs, searching only the company/year the question names.
 
     ``index`` is any retriever with ``retrieve(query, k)`` returning items that have
     ``chunk_id`` and ``score``: the BM25 index or the dense index. It ranks every chunk,
     then chunks outside the filter are skipped. This matches how src/eval_retrieval.py
     and src/task10_compare.py apply the same filter.
+
+    With ``page_tags`` (from statement_boost.tag_pages), the statement pages the question
+    needs move to the front before the top k are taken (src/retrieval/statement_boost.py).
+    Scores are the search's own, unchanged.
     """
     keep = allowed(question, chunks)
     allowed_ids = {c["chunk_id"] for c, ok in zip(chunks, keep) if ok}
     ranked = index.retrieve(question, k=len(chunks))
-    top = [r for r in ranked if r.chunk_id in allowed_ids][:k]
-    return [(by_id[r.chunk_id], r.score) for r in top]
+    ranked = [r for r in ranked if r.chunk_id in allowed_ids]
+    if page_tags is not None:
+        wanted, _rule = question_statements(question)
+        ranked = boost(ranked, wanted, page_tags, chunk_id=lambda r: r.chunk_id)
+    return [(by_id[r.chunk_id], r.score) for r in ranked[:k]]
 
 
 # ---------------------------------------------------------------- 2. prompt
@@ -329,11 +339,12 @@ def to_response(financebench_id: str, meta: dict, retrieved: list[tuple[dict, fl
 # ---------------------------------------------------------------- 5. one question, end to end
 
 def answer_question(financebench_id: str, question: str, meta: dict, index: Any,
-                    chunks: list[dict], by_id: dict[str, dict], llm, k: int = TOP_K) -> dict:
+                    chunks: list[dict], by_id: dict[str, dict], llm, k: int = TOP_K,
+                    page_tags: dict[str, frozenset[str]] | None = None) -> dict:
     """Run one question through search, prompt, model and formatting."""
     start = time.perf_counter()
     failure = None
-    retrieved = retrieve(question, index, chunks, by_id, k)
+    retrieved = retrieve(question, index, chunks, by_id, k, page_tags)
     if not retrieved:  # nothing matched: don't ask the model to answer from nothing
         reply, raw, calls, sent = {"abstained": True}, "", 0, 0
     else:
@@ -381,6 +392,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--embed-revision", default=EMBED_REVISION,
                         help="pinned 40-character revision of the embedding model")
     parser.add_argument("--device", default="cpu", help="device for the embedding model: cpu, cuda or mps")
+    parser.add_argument("--boost", choices=["none", "statements"], default="none",
+                        help="statements = put the financial statement pages the question needs first")
     parser.add_argument("--num-ctx", type=int, default=NUM_CTX,
                         help="model context window in tokens (8192 fits qwen3:8b on an 8 GB card)")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="results file for --all-dev")
@@ -418,17 +431,24 @@ def main(argv: list[str] | None = None) -> None:
         index = build_dense_index(chunks, args.embed_model, args.embed_revision, args.device)
     else:
         index = build_index(chunks)
+    page_tags = None
+    if args.boost == "statements":
+        page_tags = tag_pages(chunks)
+        print(f"statement boost on: {sum(bool(t) for t in page_tags.values())} of {len(chunks)} "
+              "pages tagged as statement pages")
     llm = FakeLLM() if args.llm == "fake" else OllamaLLM(args.model, args.num_ctx)
 
     if args.id:
-        result = answer_question(args.id, dev[args.id], meta[args.id], index, chunks, by_id, llm, args.k)
+        result = answer_question(args.id, dev[args.id], meta[args.id], index, chunks, by_id, llm,
+                                 args.k, page_tags)
         print(json.dumps(result, indent=2))
         return
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w", encoding="utf-8") as f:
         for n, fid in enumerate(ids, start=1):
-            result = answer_question(fid, dev[fid], meta[fid], index, chunks, by_id, llm, args.k)
+            result = answer_question(fid, dev[fid], meta[fid], index, chunks, by_id, llm,
+                                     args.k, page_tags)
             f.write(json.dumps(result) + "\n")
             status = "ERROR" if "error" in result else "abstained" if result["abstained"] else "answered"
             tokens = getattr(llm, "last_prompt_tokens", None)
@@ -447,6 +467,7 @@ def main(argv: list[str] | None = None) -> None:
                      + " + company/year filter",
         "embed_revision": args.embed_revision if args.retriever == "dense" else None,
         "bm25_config": config_record() if args.retriever == "bm25" else None,
+        "boost": args.boost,
         "questions": len(ids),
     }
     args.out.with_suffix(".meta.json").write_text(json.dumps(run_record, indent=2) + "\n", encoding="utf-8")
