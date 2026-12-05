@@ -85,3 +85,60 @@ def test_run_refuses_a_question_that_is_not_in_the_dev_set(tmp_path, monkeypatch
     with pytest.raises(SystemExit, match="never run here"):
         T.main(["run", "--setup", "x", "--ids-file", str(ids_file), "--llm", "fake",
                 "--retriever", "bm25", "--out", str(tmp_path / "t.csv")])
+
+
+def _one_question_setup(tmp_path, monkeypatch, n_questions=1):
+    dev_rows = list(P.load_rows(P.DATASET))
+    dev_ids = {l.strip() for l in P.DEV_IDS.read_text(encoding="utf-8").splitlines() if l.strip()}
+    rows = [r for r in dev_rows if r["financebench_id"] in dev_ids][:n_questions]
+    chunks = list({f"{r['doc_name']}_p1_0": {
+        "chunk_id": f"{r['doc_name']}_p1_0", "doc_name": r["doc_name"], "page_num": 1,
+        "section": "", "text": "revenue net income", "company": r["company"],
+        "doc_type": r["doc_type"], "doc_period": r["doc_period"], "doc_link": ""} for r in rows}.values())
+    monkeypatch.setattr(P, "load_chunks", lambda: (chunks, {c["chunk_id"]: c for c in chunks}))
+    ids_file = tmp_path / "ids.txt"
+    ids_file.write_text("\n".join(r["financebench_id"] for r in rows) + "\n", encoding="utf-8")
+    return ids_file
+
+
+def _failing(monkeypatch, fail_after=0):
+    """Make answer_question report a failed model call (after `fail_after` good ones)."""
+    real = P.answer_question
+    calls = {"n": 0}
+
+    def fake(*a, **k):
+        calls["n"] += 1
+        result = real(*a, **k)
+        if calls["n"] > fail_after:
+            result["error"] = "Failed to connect to Ollama"
+        return result
+    monkeypatch.setattr(P, "answer_question", fake)
+
+
+def test_summary_leaves_failed_rows_out_of_every_average():
+    rows = make_rows("T4", "8B", [10, 12, 14])
+    bad = dict(rows[0], rep="4", total_s="20.0", error="Failed to connect to Ollama")
+    text = T.summarize(rows + [bad])
+    assert "| T4 | 8B | 1 x 3 | 12.0 | 12.0 | 14.0 | 10.0-14.0 |" in text   # same as without it
+    assert "1 left out" in text
+
+
+def test_run_stops_and_saves_nothing_when_the_warm_up_fails(tmp_path, monkeypatch):
+    ids_file = _one_question_setup(tmp_path, monkeypatch)
+    _failing(monkeypatch)
+    out = tmp_path / "t.csv"
+    with pytest.raises(SystemExit, match="warm-up question failed"):
+        T.main(["run", "--setup", "x", "--ids-file", str(ids_file), "--llm", "fake",
+                "--retriever", "bm25", "--out", str(out)])
+    assert not out.exists()
+
+
+def test_run_stops_after_three_failures_in_a_row(tmp_path, monkeypatch):
+    ids_file = _one_question_setup(tmp_path, monkeypatch, n_questions=5)
+    _failing(monkeypatch, fail_after=1)          # warm-up works, then the server "dies"
+    out = tmp_path / "t.csv"
+    with pytest.raises(SystemExit, match="3 questions in a row failed"):
+        T.main(["run", "--setup", "x", "--ids-file", str(ids_file), "--llm", "fake",
+                "--retriever", "bm25", "--reps", "1", "--out", str(out)])
+    with out.open(newline="", encoding="utf-8") as f:
+        assert len(list(csv.DictReader(f))) == 3     # warm-up + 2 failed rows; the 3rd is not saved

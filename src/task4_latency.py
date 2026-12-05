@@ -47,6 +47,7 @@ from src import pipeline as P
 ROOT = P.ROOT
 SAMPLE = ROOT / "results" / "task4_sample_ids.txt"
 OUT = ROOT / "results" / "task4-latency.csv"
+MAX_FAILURES_IN_A_ROW = 3   # a dead model server fails every question; stop instead of timing it
 
 COLUMNS = [
     "date", "device", "setup", "rep", "financebench_id", "question_type", "question_reasoning",
@@ -168,12 +169,21 @@ def cmd_run(args: argparse.Namespace) -> None:
 
     # Rep 0: one throwaway question that pays for loading the model. Kept, but never averaged.
     row = time_one(0, ids[0])
+    if row["error"]:
+        raise SystemExit(f"The warm-up question failed ({row['error']}). Nothing was saved. "
+                         "Check that the model server is running (for Ollama: `ollama list`).")
     append_row(args.out, row)
     print(f"warm-up question: {row['total_s']} s (includes loading the model)")
 
+    failures = 0   # in a row
     for rep in range(1, args.reps + 1):
         for n, fid in enumerate(ids, start=1):
             row = time_one(rep, fid)
+            failures = failures + 1 if row["error"] else 0
+            if failures >= MAX_FAILURES_IN_A_ROW:
+                raise SystemExit(f"{failures} questions in a row failed ({row['error']}). Stopping. "
+                                 "The rows written so far include these failures, which the summary "
+                                 "leaves out of every average.")
             append_row(args.out, row)
             print(f"[rep {rep}/{args.reps}  {n}/{len(ids)}] {fid}  {row['total_s']} s "
                   f"(search {row['search_s']} s)  "
@@ -205,12 +215,16 @@ def load_rows(paths: list[Path]) -> list[dict]:
 
 
 def summarize(rows: list[dict]) -> str:
-    """Markdown tables from timing rows. Rep 0 (warm-up) is left out of every average."""
+    """Markdown tables from timing rows. Rep 0 (warm-up) and rows whose model call failed are
+    left out of every average; the failures are counted in the last column."""
     groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
     warm: dict[tuple[str, str], dict] = {}
+    failed: dict[tuple[str, str], int] = defaultdict(int)
     for row in rows:
         key = (row["device"], row["setup"])
-        if row["rep"] == "0":
+        if row["error"]:           # a failed call measures the retries, not the model
+            failed[key] += 1
+        elif row["rep"] == "0":
             warm[key] = row
         else:
             groups[key].append(row)
@@ -218,7 +232,7 @@ def summarize(rows: list[dict]) -> str:
     out: list[str] = []
     out.append("### Seconds per question (warm-up question excluded)\n")
     out.append("| Device | Setup | Questions x reps | Mean | Median | 90th pct | Rep means (min-max) "
-               "| Search (mean) | Model (mean) | Prompt tokens (mean) | Abstained | Errors |")
+               "| Search (mean) | Model (mean) | Prompt tokens (mean) | Abstained | Failed rows |")
     out.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
     fastest = min((statistics.mean(float(r["total_s"]) for r in g) for g in groups.values()), default=None)
     for key in sorted(groups):
@@ -238,7 +252,7 @@ def summarize(rows: list[dict]) -> str:
             f"{statistics.mean(float(r['model_s']) for r in g):.1f} | "
             f"{(statistics.mean(tokens) if tokens else 0):.0f} | "
             f"{sum(r['abstained'] == 'True' for r in g)}/{len(g)} | "
-            f"{sum(bool(r['error']) for r in g)} |")
+            f"{failed[key]} left out |")
     if fastest:
         out.append(f"\nFastest setup: {fastest:.1f} s per question on average.")
 
